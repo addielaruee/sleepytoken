@@ -122,10 +122,9 @@ pub fn todos(repos: &[PathBuf], days: u32) -> Vec<Item> {
     for repo in repos.iter().filter(|r| active(r, days) && mine(r, days)) {
         let Some(out) = util::run_capture(
             Command::new("git").arg("-C").arg(repo).args([
-                "-c",
-                "core.quotePath=false",
                 "grep",
                 "-n",
+                "-z",
                 "-I",
                 "-E",
                 "--max-count=3",
@@ -139,15 +138,20 @@ pub fn todos(repos: &[PathBuf], days: u32) -> Vec<Item> {
             .and_then(|git| util::mtime(&git.join("index")))
             .unwrap_or_else(Local::now);
         let mut kept = 0usize;
-        for line in out.stdout.lines() {
-            if kept >= 15 {
+        // With -z, git grep separates the path and line number with NULs.
+        // Only the matching text ends at a newline, which can also occur in a path.
+        let mut output = out.stdout.as_str();
+        while kept < 15 {
+            let Some((file, rest)) = output.split_once('\0') else {
                 break;
-            }
-            let mut parts = line.splitn(3, ':');
-            let (Some(file), Some(num), Some(text)) = (parts.next(), parts.next(), parts.next())
-            else {
-                continue;
             };
+            let Some((num, rest)) = rest.split_once('\0') else {
+                break;
+            };
+            let Some((text, rest)) = rest.split_once('\n') else {
+                break;
+            };
+            output = rest;
             if file.contains("node_modules")
                 || file.contains("vendor/")
                 || file.contains("third_party/")
@@ -495,7 +499,16 @@ mod tests {
             "/* TODO: handle a truncated stream at the end of the window */\n",
         )
         .unwrap();
-        for dir in ["Pods/Alamofire", "ios/Carthage/Checkouts/Charts"] {
+        for dir in [
+            "Pods/Alamofire",
+            "ios/Carthage/Checkouts/Charts",
+            #[cfg(unix)]
+            "Pods/Lib\tName",
+            #[cfg(unix)]
+            "app:ios/Pods/Library",
+            #[cfg(unix)]
+            "Pods/Lib\nName",
+        ] {
             let dependency = repo.join(dir);
             std::fs::create_dir_all(&dependency).unwrap();
             std::fs::write(
