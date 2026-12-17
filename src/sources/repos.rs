@@ -151,6 +151,10 @@ pub fn todos(repos: &[PathBuf], days: u32) -> Vec<Item> {
             if file.contains("node_modules")
                 || file.contains("vendor/")
                 || file.contains("third_party/")
+                || Path::new(file)
+                    .ancestors()
+                    .skip(1)
+                    .any(|dir| dir.ends_with("Pods") || dir.ends_with("Carthage/Checkouts"))
                 || file.ends_with(".min.js")
                 || file.ends_with(".min.css")
             {
@@ -491,6 +495,15 @@ mod tests {
             "/* TODO: handle a truncated stream at the end of the window */\n",
         )
         .unwrap();
+        for dir in ["Pods/Alamofire", "ios/Carthage/Checkouts/Charts"] {
+            let dependency = repo.join(dir);
+            std::fs::create_dir_all(&dependency).unwrap();
+            std::fs::write(
+                dependency.join("Library.swift"),
+                "// TODO: remove the deprecated API in the next release\n",
+            )
+            .unwrap();
+        }
         std::fs::write(
             repo.join("theme.min.css"),
             "/* TODO: remove the legacy grid fallback for old browsers */\n",
