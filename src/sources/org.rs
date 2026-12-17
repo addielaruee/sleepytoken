@@ -458,10 +458,16 @@ fn is_table_rule(line: &str) -> bool {
     line.starts_with("|-") && line.chars().all(|c| matches!(c, '|' | '-' | '+'))
 }
 
+fn plain_idea(raw: &str) -> Option<&str> {
+    list_item(raw)
+        .map(str::trim_end)
+        .filter(|text| text.chars().count() >= 12)
+}
+
 /// Body text worth showing: no drawers, keyword lines, planning lines, table rules,
 /// timestamps, or checkbox and idea items (with their continuation lines), which are
 /// ideas of their own.
-fn prose<'a>(body: &[&'a str]) -> Vec<&'a str> {
+fn prose<'a>(body: &[&'a str], under_ideas: bool) -> Vec<&'a str> {
     let hidden = drawer_mask(body);
     let mut out = Vec::new();
     let mut item_indent: Option<usize> = None;
@@ -477,7 +483,10 @@ fn prose<'a>(body: &[&'a str]) -> Vec<&'a str> {
             }
             item_indent = None;
         }
-        if checkbox(raw).is_some() || ideas::starts_like_idea(line) {
+        if checkbox(raw).is_some()
+            || ideas::starts_like_idea(line)
+            || (under_ideas && plain_idea(raw).is_some())
+        {
             item_indent = Some(indent(raw));
             continue;
         }
@@ -577,7 +586,7 @@ pub fn parse(
                 .starts_with("#+title:")
                 .then(|| l["#+title:".len()..].trim().to_string())
         });
-        let text = prose(pre);
+        let text = prose(pre, false);
         let chars: usize = text.iter().map(|l| l.chars().count()).sum();
         let when = latest_date(pre).unwrap_or(file_when);
         if chars >= 60 && note_ok(when) {
@@ -586,7 +595,9 @@ pub fn parse(
             let weight = 0.75 + 0.5 * ideas::marker_weight(&snip);
             push(&mut out, 0, snip, when, weight);
         }
-        checkbox_lines(pre, 0, &[], when, |n, t, w, wt| push(&mut out, n, t, w, wt));
+        checkbox_lines(pre, 0, &[], false, when, |n, t, w, wt| {
+            push(&mut out, n, t, w, wt)
+        });
     }
 
     // Ancestors: (level, title, done, archived or commented out).
@@ -610,7 +621,8 @@ pub fn parse(
 
         let body = &lines[start + 1..end];
         let when = latest_date(&lines[start..end]).unwrap_or(file_when);
-        let text = prose(body);
+        let under_ideas = ideas::idea_heading(&h.title);
+        let text = prose(body, under_ideas);
         let tags = if h.tags.is_empty() {
             String::new()
         } else {
@@ -642,19 +654,20 @@ pub fn parse(
         }
         let mut full = path.clone();
         full.push(h.title.clone());
-        checkbox_lines(body, start + 1, &full, when, |n, t, w, wt| {
+        checkbox_lines(body, start + 1, &full, under_ideas, when, |n, t, w, wt| {
             push(&mut out, n, t, w, wt)
         });
     }
     out
 }
 
-/// Open checkbox items (with up to two continuation lines) and `Idea:` / `TODO:` lines
-/// in an entry's body, each dated by its own timestamp when it has one.
+/// Open checkboxes, explicit idea markers and plain lists under idea headings.
+/// Each item takes up to two continuation lines and its own timestamp if present.
 fn checkbox_lines(
     body: &[&str],
     offset: usize,
     path: &[String],
+    under_ideas: bool,
     when: DateTime<Local>,
     mut push: impl FnMut(usize, String, DateTime<Local>, f64),
 ) {
@@ -672,6 +685,15 @@ fn checkbox_lines(
             // A bare label such as `Next steps:` is not an idea by itself.
             None if ideas::starts_like_idea(line) && label_text(line).chars().count() >= 8 => {
                 (line, 2.5)
+            }
+            None if under_ideas => {
+                let Some(text) = plain_idea(raw) else {
+                    continue;
+                };
+                if struck_whole(text) {
+                    continue;
+                }
+                (text, 2.5)
             }
             None => continue,
         };
@@ -912,6 +934,47 @@ We keep hitting flaky canaries; maybe we should build a retry dashboard.
         assert!(!texts.iter().any(|t| t.contains("not a box")));
         assert!(!texts.iter().any(|t| t.contains("already done")));
         assert_eq!(items.len(), 4);
+    }
+
+    #[test]
+    fn plain_list_under_ideas_yields_one_idea_per_item() {
+        let body = "* Ideas
+- a kite designer app for the beach
+- a planner for the spring beds
+- a weather map for my running routes
+";
+        assert_eq!(
+            texts(body),
+            [
+                "(under \"Ideas\") a kite designer app for the beach",
+                "(under \"Ideas\") a planner for the spring beds",
+                "(under \"Ideas\") a weather map for my running routes",
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_ideas_use_the_current_heading_and_count_characters() {
+        let body = "* Backlog
+- café finder
+1. garden timer
+  for seedlings
+- [X] a completed project
+- +a discarded project+
+** Notes
+- a list item that stays in the body of a long enough note
+";
+        let items = parse(body, "org", "notes.org", Local::now(), 21);
+        assert_eq!(items.len(), 2);
+        assert_eq!(
+            items[0].text,
+            "(under \"Backlog\") garden timer for seedlings"
+        );
+        assert_eq!(items[0].weight, 2.5);
+        assert_eq!(
+            items[1].text,
+            "(under \"Backlog\") Notes - a list item that stays in the body of a long enough note"
+        );
     }
 
     #[test]
