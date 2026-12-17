@@ -458,6 +458,8 @@ fn is_table_rule(line: &str) -> bool {
     line.starts_with("|-") && line.chars().all(|c| matches!(c, '|' | '-' | '+'))
 }
 
+const MAX_CONTINUATION_LINES: usize = 2;
+
 fn plain_idea(raw: &str) -> Option<&str> {
     list_item(raw)
         .map(str::trim_end)
@@ -470,24 +472,26 @@ fn plain_idea(raw: &str) -> Option<&str> {
 fn prose<'a>(body: &[&'a str], under_ideas: bool) -> Vec<&'a str> {
     let hidden = drawer_mask(body);
     let mut out = Vec::new();
-    let mut item_indent: Option<usize> = None;
-    for (raw, hide) in body.iter().zip(hidden) {
+    let mut item = None;
+    for (i, (raw, hide)) in body.iter().zip(hidden).enumerate() {
         let line = raw.trim();
         if hide || line.is_empty() {
-            item_indent = None;
+            item = None;
             continue;
         }
-        if let Some(n) = item_indent {
-            if indent(raw) > n && list_item(raw).is_none() {
+        if let Some((level, end)) = item {
+            if i <= end && indent(raw) > level && list_item(raw).is_none() {
                 continue;
             }
-            item_indent = None;
+            item = None;
         }
-        if checkbox(raw).is_some()
-            || ideas::starts_like_idea(line)
-            || (under_ideas && plain_idea(raw).is_some())
-        {
-            item_indent = Some(indent(raw));
+        if checkbox(raw).is_some() || ideas::starts_like_idea(line) {
+            item = Some((indent(raw), body.len()));
+            continue;
+        }
+        if under_ideas && plain_idea(raw).is_some() {
+            // Keep any prose beyond the lines included in the extracted idea.
+            item = Some((indent(raw), i + MAX_CONTINUATION_LINES));
             continue;
         }
         // Org comments (`#`, `# …`, `#+…`) and fixed-width lines (`:`, `: …`) are
@@ -672,8 +676,9 @@ fn checkbox_lines(
     mut push: impl FnMut(usize, String, DateTime<Local>, f64),
 ) {
     let hidden = drawer_mask(body);
+    let mut next_item = 0;
     for (i, raw) in body.iter().enumerate() {
-        if hidden[i] {
+        if i < next_item || hidden[i] {
             continue;
         }
         let line = raw.trim();
@@ -683,7 +688,15 @@ fn checkbox_lines(
             Some((rest, true)) if rest.chars().count() >= 8 => (rest, 3.0),
             Some(_) => continue,
             // A bare label such as `Next steps:` is not an idea by itself.
-            None if ideas::starts_like_idea(line) && label_text(line).chars().count() >= 8 => {
+            None if ideas::starts_like_idea(line) => {
+                let marker = if under_ideas {
+                    list_item(raw).unwrap_or(line)
+                } else {
+                    line
+                };
+                if label_text(marker).chars().count() < 8 {
+                    continue;
+                }
                 (line, 2.5)
             }
             None if under_ideas => {
@@ -704,8 +717,11 @@ fn checkbox_lines(
                 !**h && !l.trim().is_empty() && indent(l) > indent(raw) && list_item(l).is_none()
             })
             .map(|(l, _)| l.trim())
-            .take(2)
+            .take(MAX_CONTINUATION_LINES)
             .collect();
+        if under_ideas {
+            next_item = i + 1 + more.len();
+        }
         let mut own = vec![*raw];
         own.extend(&more);
         let item_when = latest_date(&own).unwrap_or(when);
@@ -975,6 +991,46 @@ We keep hitting flaky canaries; maybe we should build a retry dashboard.
             items[1].text,
             "(under \"Backlog\") Notes - a list item that stays in the body of a long enough note"
         );
+    }
+
+    #[test]
+    fn plain_ideas_leave_later_prose_in_the_note() {
+        let body = "* Ideas
+- Make a garden planner
+  for seedlings
+  and cuttings
+  These notes describe how the garden is laid out today.
+";
+        assert_eq!(
+            texts(body),
+            [
+                "Ideas These notes describe how the garden is laid out today.",
+                "(under \"Ideas\") Make a garden planner for seedlings and cuttings",
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_idea_continuations_are_only_read_once() {
+        let body = "* Ideas
+- Build a garden planner
+  Idea: share planting calendars
+- Track rainfall
+Idea: remind me to water the beds
+";
+        assert_eq!(
+            texts(body),
+            [
+                "(under \"Ideas\") Build a garden planner Idea: share planting calendars",
+                "(under \"Ideas\") Track rainfall",
+                "(under \"Ideas\") Idea: remind me to water the beds",
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_labels_are_not_plain_ideas() {
+        assert!(texts("* Ideas\n+ Open questions:\n- Open questions:\n").is_empty());
     }
 
     #[test]
